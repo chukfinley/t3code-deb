@@ -167,10 +167,16 @@ jobs:
           done
 
           # Catches a package that unpacks without the actual binary.
-          dpkg -c "${deb}" | grep -qE '/t3code$' || {
+          # Read the listing into a variable first: piping into `grep -q` makes
+          # grep exit on the first match, and the resulting SIGPIPE kills
+          # dpkg-deb mid-write, which pipefail then reports as a failure — so
+          # finding the binary would fail the check.
+          contents=$(dpkg -c "${deb}")
+          if ! grep -qE '/t3code$' <<<"${contents}"; then
             echo "ERROR: t3code executable not found in package" >&2
             exit 1
-          }
+          fi
+          echo "Executable present ✅"
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
