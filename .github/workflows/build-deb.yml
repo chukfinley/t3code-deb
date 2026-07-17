@@ -1,0 +1,192 @@
+name: Build .deb from upstream
+
+# Builds a Debian package from an unmodified upstream T3 Code checkout.
+# This repo holds no upstream code — it clones a tag, applies the two-field
+# metadata patch, builds, and publishes. Nothing to merge, nothing to rebase.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build (default: latest release)"
+        required: false
+        type: string
+      prerelease:
+        description: "Include upstream prereleases when resolving 'latest'"
+        required: false
+        type: boolean
+        default: true
+  schedule:
+    - cron: "0 6 * * *"
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: pingdotgg/t3code
+
+jobs:
+  resolve:
+    name: Resolve upstream tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      should_build: ${{ steps.pick.outputs.should_build }}
+    steps:
+      - name: Pick tag and skip work already released
+        id: pick
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          ALLOW_PRERELEASE: ${{ inputs.prerelease != 'false' }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "${INPUT_TAG}" ]]; then
+            tag="${INPUT_TAG}"
+          elif [[ "${ALLOW_PRERELEASE}" == "true" ]]; then
+            # /releases/latest hides prereleases, and upstream ships nightlies.
+            tag=$(gh api "repos/${UPSTREAM_REPO}/releases?per_page=1" --jq '.[0].tag_name')
+          else
+            tag=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')
+          fi
+
+          if [[ -z "${tag}" || "${tag}" == "null" ]]; then
+            echo "Could not resolve an upstream tag" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+          # A manual dispatch with an explicit tag always rebuilds; the cron
+          # should stay quiet once a tag is out.
+          if [[ -z "${INPUT_TAG}" ]] && gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::${tag} already built — nothing to do"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Building ${tag}"
+          fi
+
+  build:
+    name: Build .deb (${{ needs.resolve.outputs.tag }})
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+        with:
+          path: builder
+
+      - name: Clone upstream at tag
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${TAG}" \
+            "https://github.com/${UPSTREAM_REPO}.git" upstream
+
+      - name: Patch deb metadata
+        working-directory: upstream
+        run: node ../builder/scripts/patch-deb-metadata.mjs
+
+      # electron-builder shells out to these: dpkg/fakeroot to assemble the
+      # package, imagemagick to resize the Linux desktop icons.
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg fakeroot imagemagick
+
+      # Upstream pins Node in engines (currently ^24) and the package manager in
+      # packageManager. Read both from the checkout so a bump upstream doesn't
+      # silently break the build here.
+      - name: Read required Node version
+        id: node
+        run: |
+          set -euo pipefail
+          # engines.node is a range ("^24.13.1"); setup-node wants a version or
+          # major, so hand it the major.
+          major=$(node -p "require('./upstream/package.json').engines.node.match(/(\d+)/)[1]")
+          echo "major=${major}" >> "$GITHUB_OUTPUT"
+          echo "::notice::Upstream requires Node ${major}.x"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.node.outputs.major }}
+
+      # corepack pins the exact pnpm from packageManager. The build needs the vp
+      # (Vite+) toolchain, which only exists after install.
+      - name: Install dependencies
+        working-directory: upstream
+        env:
+          CI: "true"
+        run: |
+          corepack enable
+          corepack pnpm install --frozen-lockfile
+
+      - name: Build .deb
+        working-directory: upstream
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          CI: "true"
+        run: |
+          set -euo pipefail
+          node_modules/.bin/vp run dist:desktop:artifact \
+            --platform linux \
+            --target deb \
+            --arch x64 \
+            --build-version "${TAG#v}" \
+            --verbose
+
+      - name: Verify package metadata
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          debs=(release/*.deb)
+          if (( ${#debs[@]} == 0 )); then
+            echo "No .deb produced" >&2
+            exit 1
+          fi
+
+          deb="${debs[0]}"
+          echo "Built: ${deb}"
+          dpkg -I "${deb}"
+
+          # An empty Homepage/Maintainer means the patch silently no-op'd.
+          for field in Homepage Maintainer; do
+            value=$(dpkg -f "${deb}" "${field}")
+            if [[ -z "${value}" ]]; then
+              echo "ERROR: ${field} missing from control file" >&2
+              exit 1
+            fi
+            echo "${field}: ${value}"
+          done
+
+          # Catches a package that unpacks without the actual binary.
+          dpkg -c "${deb}" | grep -qE '/t3code$' || {
+            echo "ERROR: t3code executable not found in package" >&2
+            exit 1
+          }
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          name: T3 Code ${{ needs.resolve.outputs.tag }} (.deb)
+          body: |
+            Unofficial Debian/Ubuntu package built from upstream
+            [`${{ needs.resolve.outputs.tag }}`](https://github.com/pingdotgg/t3code/releases/tag/${{ needs.resolve.outputs.tag }}).
+
+            Built from unmodified upstream source; the only change is the
+            packaging metadata (`homepage`, `maintainer`) that the deb target
+            requires. Not affiliated with T3 Tools.
+
+            ```bash
+            sudo apt install ./T3-Code-*-amd64.deb
+            ```
+          files: upstream/release/*.deb
+          fail_on_unmatched_files: true
